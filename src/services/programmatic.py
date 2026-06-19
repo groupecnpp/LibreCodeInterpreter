@@ -6,24 +6,28 @@ to request external tool calls and resume with results.
 
 import asyncio
 import json
+import math
 import os
 import re
 import shlex
 import signal
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import structlog
 
 from ..config import settings
 from ..models.programmatic import (
+    PTCFileInput,
     PTCToolCall,
     PTCToolDefinition,
     PTCToolResult,
     ProgrammaticExecResponse,
 )
+from .interfaces import FileServiceInterface
 from .sandbox.manager import SandboxManager
 from .sandbox.nsjail import NsjailConfig, SandboxInfo
 
@@ -46,10 +50,13 @@ class PausedContext:
     sandbox_info: SandboxInfo
     process: asyncio.subprocess.Process
     session_id: str
+    lang: str = "py"
     round_trip_count: int = 0
     timeout_handle: Optional[asyncio.TimerHandle] = None
     accumulated_stdout: str = ""
     accumulated_stderr: str = ""
+    execution_deadline: float = 0.0
+    execution_timeout_seconds: int = 0
 
 
 class ProgrammaticService:
@@ -59,10 +66,15 @@ class ProgrammaticService:
     manages the request/response protocol for tool calls.
     """
 
-    def __init__(self, sandbox_manager: Optional[SandboxManager] = None):
+    def __init__(
+        self,
+        sandbox_manager: Optional[SandboxManager] = None,
+        file_service: Optional[FileServiceInterface] = None,
+    ):
         self._sandbox_manager = sandbox_manager or SandboxManager()
         self._nsjail_config = NsjailConfig()
         self._paused_contexts: Dict[str, PausedContext] = {}
+        self._file_service = file_service
 
     async def start_execution(
         self,
@@ -70,80 +82,102 @@ class ProgrammaticService:
         tools: List[PTCToolDefinition],
         session_id: str,
         timeout: Optional[int] = None,
-        files: Optional[List[Dict[str, Any]]] = None,
+        files: Optional[List[PTCFileInput]] = None,
+        lang: str = "py",
     ) -> ProgrammaticExecResponse:
         """Start a new PTC execution.
 
-        Creates an nsjail sandbox, copies ptc_server.py into it,
-        and starts execution with the provided code and tools.
+        Creates an nsjail sandbox, copies the appropriate PTC server script
+        into it, and starts execution with the provided code and tools.
 
         Args:
-            code: Python code to execute
+            code: Code to execute (Python or bash, depending on `lang`)
             tools: Tool definitions available to the code
             session_id: Session identifier
             timeout: Execution timeout in seconds
-            files: Optional files to mount in sandbox
+            files: Optional referenced prior-session files to mount in sandbox
+            lang: PTC language. "py" runs ptc_server.py (asyncio + Python).
+                "bash" runs ptc_bash_server.py (Python wrapper that spawns
+                bash with one auto-generated function per tool).
 
         Returns:
             ProgrammaticExecResponse with status and optional tool_calls
         """
-        execution_timeout = timeout or settings.max_execution_time
+        if lang not in ("py", "bash"):
+            return ProgrammaticExecResponse(
+                status="error",
+                session_id=session_id,
+                error=f"Unsupported PTC lang: {lang!r}",
+            )
 
-        # Create sandbox
+        execution_timeout = timeout or settings.max_execution_time
+        execution_deadline = time.monotonic() + execution_timeout
+
+        # Bash PTC sandbox runs as the bash uid; python PTC sandbox runs as py.
+        sandbox_language = lang
         sandbox_info = self._sandbox_manager.create_sandbox(
             session_id=session_id,
-            language="py",
+            language=sandbox_language,
             repl_mode=False,
         )
 
         try:
-            # Copy ptc_server.py into the sandbox data dir
-            ptc_server_path = Path("/opt/ptc_server.py")
+            ptc_server_filename = (
+                "ptc_bash_server.py" if lang == "bash" else "ptc_server.py"
+            )
+            ptc_server_path = Path("/opt") / ptc_server_filename
             if not ptc_server_path.exists():
                 # Fallback: try relative path (local development)
                 ptc_server_path = (
-                    Path(__file__).parent.parent.parent / "docker" / "ptc_server.py"
+                    Path(__file__).parent.parent.parent / "docker" / ptc_server_filename
                 )
 
             if ptc_server_path.exists():
                 self._sandbox_manager.copy_content_to_sandbox(
                     sandbox_info,
                     ptc_server_path.read_bytes(),
-                    "/mnt/data/ptc_server.py",
-                    language="py",
+                    f"/mnt/data/{ptc_server_filename}",
+                    language=sandbox_language,
                 )
             else:
+                self._sandbox_manager.destroy_sandbox(sandbox_info)
                 return ProgrammaticExecResponse(
                     status="error",
                     session_id=session_id,
-                    error="PTC server script not found",
+                    error=f"PTC server script not found: {ptc_server_filename}",
                 )
 
             # Mount any provided files
             if files:
-                for file_info in files:
-                    filename = file_info.get("filename", "")
-                    content = file_info.get("content", b"")
-                    if filename and content:
-                        self._sandbox_manager.copy_content_to_sandbox(
-                            sandbox_info,
-                            content if isinstance(content, bytes) else content.encode(),
-                            f"/mnt/data/{filename}",
-                            language="py",
-                        )
+                file_error = await self._mount_requested_files(
+                    sandbox_info=sandbox_info,
+                    files=files,
+                    language=sandbox_language,
+                )
+                if file_error:
+                    self._sandbox_manager.destroy_sandbox(sandbox_info)
+                    return ProgrammaticExecResponse(
+                        status="error",
+                        session_id=session_id,
+                        error=file_error,
+                    )
 
-            # Build nsjail command - wrap in /bin/sh -c like SandboxExecutor
-            env = self._sandbox_manager.executor._build_sanitized_env("py")
+            # Both server scripts are launched via python3 — the bash variant
+            # is itself a Python wrapper that spawns bash internally.
+            env = self._sandbox_manager.executor._build_sanitized_env(sandbox_language)
             shell_command = [
                 "/bin/sh",
                 "-c",
-                "python3 /mnt/data/ptc_server.py",
+                f"python3 /mnt/data/{ptc_server_filename}",
             ]
             nsjail_args = self._nsjail_config.build_args(
                 sandbox_dir=str(sandbox_info.data_dir),
                 command=shell_command,
-                language="py",
+                language=sandbox_language,
                 timeout=execution_timeout,
+                # Honor ENABLE_SANDBOX_NETWORK so PTC sandboxes can also
+                # reach the inline egress proxy for skill installs.
+                network=bool(settings.enable_sandbox_network),
                 env=env,
             )
 
@@ -151,6 +185,10 @@ class ProgrammaticService:
             nsjail_cmd = " ".join(
                 shlex.quote(str(a)) for a in [settings.nsjail_binary] + nsjail_args
             )
+
+            tmpfs_size = settings.sandbox_tmpfs_size_mb
+            noexec_tmpfs = "noexec,nosuid,nodev,"
+            deps_path = settings.skill_deps_path
 
             wrapper_cmd = (
                 f"mount --bind {shlex.quote(str(sandbox_info.data_dir))} /mnt/data && "
@@ -160,7 +198,21 @@ class ProgrammaticService:
                 f"mount -t tmpfs -o size=1k tmpfs /app/ssl && "
                 f"mount -t tmpfs -o size=1k tmpfs /app/dashboard && "
                 f"mount -t tmpfs -o size=1k tmpfs /app/src && "
-                f"mount --bind /tmp/empty_proc /proc && "
+                # /proc kept accessible: PTC may invoke LibreOffice (soffice)
+                # for document-processing skills. soffice hard-fails without
+                # /proc. PID namespace inside nsjail still restricts visibility
+                # to sandbox processes.
+                # BUG-007: Ephemeral /tmp with noexec,nosuid,nodev
+                f"mount -t tmpfs -o {noexec_tmpfs}size={tmpfs_size}m,mode=1777 tmpfs /tmp && "
+                # BUG-008: Lock down other writable paths
+                f"mount -t tmpfs -o {noexec_tmpfs}size=1m,mode=1777 tmpfs /var/tmp && "
+                f"mount -t tmpfs -o {noexec_tmpfs}size=1m,mode=1777 tmpfs /run/lock && "
+                f"mount -t tmpfs -o {noexec_tmpfs}size=1m,mode=1733 tmpfs /var/lib/php/sessions && "
+                # BUG-008: skill-deps nosuid,nodev (not noexec — installed CLIs need exec)
+                f"(test -d {shlex.quote(deps_path)} && "
+                f"mount --bind {shlex.quote(deps_path)} {shlex.quote(deps_path)} && "
+                f"mount -o remount,bind,nosuid,nodev {shlex.quote(deps_path)} "
+                f"|| true) && "
                 f"{nsjail_cmd}"
             )
 
@@ -200,6 +252,9 @@ class ProgrammaticService:
                 sandbox_info=sandbox_info,
                 session_id=session_id,
                 timeout=execution_timeout,
+                execution_deadline=execution_deadline,
+                execution_timeout_seconds=execution_timeout,
+                lang=lang,
             )
 
         except Exception as e:
@@ -252,6 +307,23 @@ class ProgrammaticService:
                 error=f"Maximum round trips ({PTC_MAX_ROUND_TRIPS}) exceeded",
             )
 
+        remaining_timeout = max(
+            0,
+            math.ceil(ctx.execution_deadline - time.monotonic()),
+        )
+        if remaining_timeout <= 0:
+            await self._cleanup_paused_context(continuation_token)
+            return ProgrammaticExecResponse(
+                status="error",
+                session_id=ctx.session_id,
+                error=(
+                    "Execution timed out after "
+                    f"{ctx.execution_timeout_seconds} seconds"
+                ),
+                stdout=ctx.accumulated_stdout,
+                stderr=ctx.accumulated_stderr,
+            )
+
         try:
             # Send tool results to the subprocess
             results_payload = {
@@ -279,10 +351,13 @@ class ProgrammaticService:
                 proc=ctx.process,
                 sandbox_info=ctx.sandbox_info,
                 session_id=ctx.session_id,
-                timeout=settings.max_execution_time,
+                timeout=max(1, remaining_timeout),
+                execution_deadline=ctx.execution_deadline,
+                execution_timeout_seconds=ctx.execution_timeout_seconds,
                 accumulated_stdout=ctx.accumulated_stdout,
                 accumulated_stderr=ctx.accumulated_stderr,
                 round_trip_count=ctx.round_trip_count,
+                lang=ctx.lang,
             )
 
         except Exception as e:
@@ -304,9 +379,12 @@ class ProgrammaticService:
         sandbox_info: SandboxInfo,
         session_id: str,
         timeout: int,
+        execution_deadline: float,
+        execution_timeout_seconds: int,
         accumulated_stdout: str = "",
         accumulated_stderr: str = "",
         round_trip_count: int = 0,
+        lang: str = "py",
     ) -> ProgrammaticExecResponse:
         """Read and process a response from the PTC server subprocess.
 
@@ -315,6 +393,8 @@ class ProgrammaticService:
             sandbox_info: Sandbox info for cleanup
             session_id: Session identifier
             timeout: Timeout in seconds
+            execution_deadline: Monotonic deadline for total execution
+            execution_timeout_seconds: Total allowed execution time
             accumulated_stdout: Previously accumulated stdout
             accumulated_stderr: Previously accumulated stderr
             round_trip_count: Current round trip count
@@ -347,7 +427,10 @@ class ProgrammaticService:
                 return ProgrammaticExecResponse(
                     status="error",
                     session_id=session_id,
-                    error=f"Execution timed out after {timeout} seconds",
+                    error=(
+                        "Execution timed out after "
+                        f"{execution_timeout_seconds} seconds"
+                    ),
                     stdout=accumulated_stdout,
                     stderr=accumulated_stderr,
                 )
@@ -369,6 +452,17 @@ class ProgrammaticService:
                 # Process may have exited without sending delimiter
                 self._kill_process(proc)
                 self._sandbox_manager.destroy_sandbox(sandbox_info)
+                if time.monotonic() >= execution_deadline:
+                    return ProgrammaticExecResponse(
+                        status="error",
+                        session_id=session_id,
+                        error=(
+                            "Execution timed out after "
+                            f"{execution_timeout_seconds} seconds"
+                        ),
+                        stdout=accumulated_stdout + stdout_buf,
+                        stderr=accumulated_stderr + stderr_buf,
+                    )
                 return ProgrammaticExecResponse(
                     status="error",
                     session_id=session_id,
@@ -420,9 +514,12 @@ class ProgrammaticService:
                     sandbox_info=sandbox_info,
                     process=proc,
                     session_id=session_id,
+                    lang=lang,
                     round_trip_count=round_trip_count,
                     accumulated_stdout=total_stdout,
                     accumulated_stderr=total_stderr,
+                    execution_deadline=execution_deadline,
+                    execution_timeout_seconds=execution_timeout_seconds,
                 )
 
                 # Set timeout for cleanup
@@ -500,6 +597,78 @@ class ProgrammaticService:
                 stdout=accumulated_stdout,
                 stderr=accumulated_stderr,
             )
+
+    async def _mount_requested_files(
+        self,
+        sandbox_info: SandboxInfo,
+        files: List[PTCFileInput],
+        language: str = "py",
+    ) -> Optional[str]:
+        """Mount referenced prior-session files into the sandbox."""
+        for file_info in files:
+            error = await self._mount_referenced_file(
+                sandbox_info, file_info, language=language
+            )
+            if error:
+                return error
+
+        return None
+
+    async def _mount_referenced_file(
+        self,
+        sandbox_info: SandboxInfo,
+        file_info: PTCFileInput,
+        language: str = "py",
+    ) -> Optional[str]:
+        """Resolve a stored file reference and mount it into /mnt/data."""
+        if self._file_service is None:
+            return "PTC file references are not available: file service not configured"
+
+        stored_file = await self._file_service.get_file_info(
+            file_info.session_id,
+            file_info.id,
+        )
+        if stored_file is None:
+            return (
+                "Referenced PTC file metadata could not be loaded: "
+                f"{file_info.session_id}/{file_info.id}"
+            )
+
+        content = await self._file_service.get_file_content(
+            file_info.session_id,
+            file_info.id,
+        )
+        if content is None:
+            return (
+                "Referenced PTC file could not be loaded: "
+                f"{file_info.session_id}/{file_info.id}"
+            )
+
+        filename = self._normalize_mount_filename(
+            file_info.name or stored_file.filename
+        )
+        self._sandbox_manager.copy_content_to_sandbox(
+            sandbox_info,
+            content,
+            f"/mnt/data/{filename}",
+            language=language,
+        )
+        return None
+
+    def _normalize_mount_filename(self, filename: Optional[str]) -> str:
+        """Sanitize filename for /mnt/data while preserving subdirectories.
+
+        Aligned with Item 4b's sanitize_relative_path so PTC file mounts use
+        the same rules as the main /exec mount path. Filenames may legitimately
+        contain `/` (skill bundles, nested data); only `..` traversal is rejected.
+        """
+        from .execution.output import OutputProcessor
+
+        candidate = (filename or "").strip()
+        normalized = OutputProcessor.sanitize_relative_path(candidate)
+        if not normalized or normalized == "_":
+            raise ValueError("Referenced PTC file input must include a valid name")
+        return normalized
 
     def _kill_process(self, proc: asyncio.subprocess.Process) -> None:
         """Kill a subprocess and its process group."""

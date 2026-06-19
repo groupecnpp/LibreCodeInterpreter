@@ -16,6 +16,7 @@ Usage:
 """
 
 import asyncio
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,7 @@ from .interfaces import (
     ExecutionServiceInterface,
     FileServiceInterface,
 )
+from .execution.output import OutputProcessor
 from .state import StateService
 from .state_archival import StateArchivalService
 
@@ -54,6 +56,12 @@ class ExecutionContext:
     request_id: str
     session_id: Optional[str] = None
     mounted_files: Optional[List[Dict[str, Any]]] = None
+    # Snapshot of (mtime_ns, size) per mounted-file basename, captured AFTER mount
+    # but BEFORE user code runs. Used by _handle_generated_files to detect
+    # in-place edits — files whose stats changed get surfaced as new generated
+    # FileRefs in the current session, so LibreChat tracks the new version on
+    # the next call. Empty when no files were mounted.
+    mounted_file_stats: Optional[Dict[str, tuple]] = None
     execution: Optional[Any] = None
     generated_files: Optional[List[FileRef]] = None
     stdout: str = ""
@@ -64,10 +72,7 @@ class ExecutionContext:
     # State persistence fields
     initial_state: Optional[str] = None
     new_state: Optional[str] = None
-    new_state_hash: Optional[str] = None  # Hash of the new state (for file linking)
     state_errors: Optional[List[str]] = None
-    # File references for state-file linking (to update state_hash after execution)
-    mounted_file_refs: Optional[List[Dict[str, str]]] = None  # [{session_id, file_id}]
     # Metrics tracking fields
     api_key_hash: Optional[str] = None
     is_env_key: bool = False
@@ -148,13 +153,13 @@ class ExecutionOrchestrator:
             self._extract_outputs(ctx)
 
             # Step 5.5: Save new state (Python only, before file handling)
-            # This sets ctx.new_state_hash needed for file-state linking
             await self._save_state(ctx)
 
-            # Step 5.6: Update mounted files to capture in-place edits
-            await self._update_mounted_files_content(ctx)
-
-            # Step 6: Handle generated files (with state_hash for linking)
+            # Step 6: Handle generated files. Includes in-place edits to mounted
+            # files now — runner._detect_generated_files compares pre-execution
+            # mtime/size against current state and surfaces edited files. Each
+            # such file becomes a new file_id owned by ctx.session_id, so
+            # LibreChat's next call references the updated content.
             ctx.generated_files = await self._handle_generated_files(ctx)
 
             # Step 7: Build response
@@ -321,21 +326,63 @@ class ExecutionOrchestrator:
         """Mount files for code execution.
 
         Behavior:
-        1. If request.files[] is provided, mount those files (explicit mounting)
-        2. If no request.files[] but session_id exists, auto-mount ALL session files
-        3. If neither, return empty list
-
-        Tracks mounted file references for updating state_hash after execution.
+        1. Mount explicit file references from request.files[]
+        2. Also auto-mount files already tracked in the current session
+        3. Deduplicate by mounted filename with precedence:
+           explicit refs > native current-session files > linked-input aliases
         """
-        # If explicit files provided, mount those (existing behavior)
+        explicit_files = []
         if ctx.request.files:
-            return await self._mount_explicit_files(ctx)
+            explicit_files = await self._mount_explicit_files(ctx)
 
-        # Auto-mount all session files when session_id exists but no explicit files
+        session_files = []
         if ctx.session_id:
-            return await self._auto_mount_session_files(ctx)
+            session_files = await self._auto_mount_session_files(ctx)
 
-        return []
+        native_session_files = [
+            file_info
+            for file_info in session_files
+            if not file_info.get("is_linked_input")
+        ]
+        linked_session_files = [
+            file_info for file_info in session_files if file_info.get("is_linked_input")
+        ]
+
+        return self._merge_mounted_files(
+            explicit_files,
+            native_session_files,
+            linked_session_files,
+        )
+
+    def _mount_dedupe_key(self, file_info: Dict[str, Any]) -> str:
+        """Return the normalized relative-path key used for mount precedence.
+
+        Use the full sanitized relative path, not just the basename: skill
+        bundles legitimately ship multiple files with the same basename at
+        different depths (e.g. `scripts/__init__.py`,
+        `scripts/office/__init__.py`, `scripts/office/validators/__init__.py`).
+        Deduping by basename would collapse them to one entry and silently
+        drop the rest, breaking `from validators import ...`-style imports.
+        """
+        return OutputProcessor.sanitize_relative_path(file_info.get("filename", ""))
+
+    def _merge_mounted_files(
+        self, *groups: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Merge mounted file groups using filename-based precedence."""
+        merged: List[Dict[str, Any]] = []
+        mounted_names = set()
+
+        for group in groups:
+            for file_info in group:
+                dedupe_key = self._mount_dedupe_key(file_info)
+                if not dedupe_key or dedupe_key in mounted_names:
+                    continue
+
+                merged.append(file_info)
+                mounted_names.add(dedupe_key)
+
+        return merged
 
     async def _mount_explicit_files(
         self, ctx: ExecutionContext
@@ -343,7 +390,6 @@ class ExecutionOrchestrator:
         """Mount explicitly requested files from request.files[]."""
         mounted = []
         mounted_ids = set()
-        file_refs = []  # Track for state-file linking
 
         for file_ref in ctx.request.files:
             # Get file info
@@ -370,6 +416,20 @@ class ExecutionOrchestrator:
             if key in mounted_ids:
                 continue
 
+            if ctx.session_id and file_ref.session_id != ctx.session_id:
+                await self.file_service.link_file_into_session(
+                    ctx.session_id,
+                    file_ref.session_id,
+                    file_info.file_id,
+                )
+
+            file_metadata = await self.file_service.get_file_metadata(
+                file_ref.session_id, file_info.file_id
+            )
+            is_read_only = (
+                file_metadata.get("is_read_only") == "1" if file_metadata else False
+            )
+
             mounted.append(
                 {
                     "file_id": file_info.file_id,
@@ -377,20 +437,12 @@ class ExecutionOrchestrator:
                     "path": file_info.path,
                     "size": file_info.size,
                     "session_id": file_ref.session_id,
+                    "is_linked_input": False,
+                    "entity_id": getattr(file_ref, "entity_id", None),
+                    "is_read_only": is_read_only,
                 }
             )
             mounted_ids.add(key)
-
-            # Track file reference for state-file linking
-            file_refs.append(
-                {
-                    "session_id": file_ref.session_id,
-                    "file_id": file_info.file_id,
-                }
-            )
-
-        # Store file refs for later state_hash update
-        ctx.mounted_file_refs = file_refs
 
         return mounted
 
@@ -413,11 +465,20 @@ class ExecutionOrchestrator:
 
         mounted = []
         mounted_ids = set()
-        file_refs = []
 
         session_files = await self.file_service.list_files(ctx.session_id)
 
         for file_info in session_files:
+            file_metadata = await self.file_service.get_file_metadata(
+                ctx.session_id, file_info.file_id
+            )
+            is_linked_input = (
+                file_metadata.get("type") == "linked_input" if file_metadata else False
+            )
+            is_read_only = (
+                file_metadata.get("is_read_only") == "1" if file_metadata else False
+            )
+
             # Skip duplicates (shouldn't happen, but defensive)
             key = (ctx.session_id, file_info.file_id)
             if key in mounted_ids:
@@ -430,20 +491,11 @@ class ExecutionOrchestrator:
                     "path": file_info.path,
                     "size": file_info.size,
                     "session_id": ctx.session_id,
+                    "is_linked_input": is_linked_input,
+                    "is_read_only": is_read_only,
                 }
             )
             mounted_ids.add(key)
-
-            # Track file reference for state-file linking
-            file_refs.append(
-                {
-                    "session_id": ctx.session_id,
-                    "file_id": file_info.file_id,
-                }
-            )
-
-        # Store file refs for later state_hash update
-        ctx.mounted_file_refs = file_refs
 
         if mounted:
             logger.debug(
@@ -456,12 +508,11 @@ class ExecutionOrchestrator:
         return mounted
 
     async def _load_state(self, ctx: ExecutionContext) -> None:
-        """Load previous state from Redis (or MinIO fallback) for Python sessions.
+        """Load previous state from Redis (or S3 fallback) for Python sessions.
 
         Priority order:
-        1. Recently uploaded state via POST /state (client-side cache restore)
-        2. Redis hot storage (within 2-hour TTL)
-        3. MinIO cold storage (archived state)
+        1. Redis hot storage (within 2-hour TTL)
+        2. S3 cold storage (archived state)
         """
         if not settings.state_persistence_enabled:
             return
@@ -478,19 +529,6 @@ class ExecutionOrchestrator:
             return
 
         try:
-            # Check if client recently uploaded state (highest priority)
-            if await self.state_service.has_recent_upload(ctx.session_id):
-                ctx.initial_state = await self.state_service.get_state(ctx.session_id)
-                if ctx.initial_state:
-                    # Clear marker so subsequent executions use normal flow
-                    await self.state_service.clear_upload_marker(ctx.session_id)
-                    logger.debug(
-                        "Using client-uploaded state",
-                        session_id=ctx.session_id[:12],
-                        state_size=len(ctx.initial_state),
-                    )
-                    return
-
             # Try Redis (hot storage)
             ctx.initial_state = await self.state_service.get_state(ctx.session_id)
             if ctx.initial_state:
@@ -501,14 +539,14 @@ class ExecutionOrchestrator:
                 )
                 return
 
-            # Try MinIO fallback (cold storage)
+            # Try S3 fallback (cold storage)
             if self.state_archival_service and settings.state_archive_enabled:
                 ctx.initial_state = await self.state_archival_service.restore_state(
                     ctx.session_id
                 )
                 if ctx.initial_state:
                     logger.debug(
-                        "Restored state from MinIO",
+                        "Restored state from S3",
                         session_id=ctx.session_id[:12],
                         state_size=len(ctx.initial_state),
                     )
@@ -519,10 +557,7 @@ class ExecutionOrchestrator:
             )
 
     async def _save_state(self, ctx: ExecutionContext) -> None:
-        """Save execution state to Redis for Python sessions.
-
-        Also updates state_hash for all mounted files (state-file linking).
-        """
+        """Save execution state to Redis for Python sessions."""
         if not settings.state_persistence_enabled:
             return
 
@@ -547,9 +582,9 @@ class ExecutionOrchestrator:
                 max_redis_bytes = settings.state_max_redis_size_mb * 1024 * 1024
 
                 if raw_size > max_redis_bytes:
-                    # Large state: store blob in MinIO, pointer in Redis
+                    # Large state: store blob in S3, pointer in Redis
                     logger.info(
-                        "State exceeds Redis threshold, storing in MinIO",
+                        "State exceeds Redis threshold, storing in S3",
                         session_id=ctx.session_id[:12],
                         state_size_mb=round(raw_size / 1024 / 1024, 1),
                         threshold_mb=settings.state_max_redis_size_mb,
@@ -560,38 +595,29 @@ class ExecutionOrchestrator:
                             ctx.session_id, ctx.new_state
                         )
                     if archived:
-                        success, state_hash = (
-                            await self.state_service.save_state_pointer(
-                                ctx.session_id,
-                                ctx.new_state,
-                                ttl_seconds=settings.state_ttl_seconds,
-                            )
+                        await self.state_service.save_state_pointer(
+                            ctx.session_id,
+                            ctx.new_state,
+                            ttl_seconds=settings.state_ttl_seconds,
                         )
                     else:
-                        # MinIO failed, fall back to Redis anyway
+                        # S3 archival failed, fall back to Redis anyway
                         logger.warning(
-                            "MinIO archival failed, falling back to Redis",
+                            "S3 archival failed, falling back to Redis",
                             session_id=ctx.session_id[:12],
                         )
-                        success, state_hash = await self.state_service.save_state(
+                        await self.state_service.save_state(
                             ctx.session_id,
                             ctx.new_state,
                             ttl_seconds=settings.state_ttl_seconds,
                         )
                 else:
                     # Normal path: store in Redis
-                    success, state_hash = await self.state_service.save_state(
+                    await self.state_service.save_state(
                         ctx.session_id,
                         ctx.new_state,
                         ttl_seconds=settings.state_ttl_seconds,
                     )
-
-                if success:
-                    ctx.new_state_hash = state_hash
-
-                    # Update state_hash for all mounted files (state-file linking)
-                    if state_hash and ctx.mounted_file_refs:
-                        await self._update_mounted_files_state_hash(ctx, state_hash)
 
             except Exception as e:
                 logger.warning(
@@ -607,117 +633,17 @@ class ExecutionOrchestrator:
                     warning=error,
                 )
 
-    async def _update_mounted_files_state_hash(
-        self, ctx: ExecutionContext, state_hash: str
-    ) -> None:
-        """Update state_hash for all mounted files after execution.
-
-        This enables "last used" semantics for state-file linking:
-        when a file is referenced and execution completes, the file's
-        state_hash is updated to the post-execution state.
-        """
-        if not ctx.mounted_file_refs:
-            return
-
-        for file_ref in ctx.mounted_file_refs:
-            try:
-                await self.file_service.update_file_state_hash(
-                    session_id=file_ref["session_id"],
-                    file_id=file_ref["file_id"],
-                    state_hash=state_hash,
-                    execution_id=ctx.request_id,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to update file state_hash",
-                    file_id=file_ref["file_id"],
-                    error=str(e),
-                )
-
-    async def _update_mounted_files_content(self, ctx: ExecutionContext) -> None:
-        """Re-upload all mounted files to capture any modifications.
-
-        This ensures in-place edits to mounted files persist after execution.
-        Called after execution completes, reads current content from container
-        and updates the file in MinIO storage.
-
-        SECURITY: Only updates files that belong to the current session.
-        Files referenced from other sessions are read-only to prevent
-        cross-session/cross-user data modification.
-        """
-        if not ctx.mounted_files or not ctx.container:
-            return
-
-        sandbox_manager = self.execution_service.sandbox_manager
-
-        for file_info in ctx.mounted_files:
-            try:
-                filename = file_info.get("filename")
-                file_id = file_info.get("file_id")
-                file_session_id = file_info.get("session_id")
-
-                if not all([filename, file_id, file_session_id]):
-                    continue
-
-                # SECURITY: Only update files from the current session
-                # Files from other sessions are read-only
-                if file_session_id != ctx.session_id:
-                    logger.debug(
-                        "Skipping update for cross-session file",
-                        filename=filename,
-                        file_session=file_session_id[:12] if file_session_id else None,
-                        exec_session=ctx.session_id[:12] if ctx.session_id else None,
-                    )
-                    continue
-
-                # SECURITY: Skip agent-assigned files (uploaded with entity_id)
-                # Agent files are read-only and cannot be modified by user code
-                file_metadata = await self.file_service.get_file_metadata(
-                    file_session_id, file_id
-                )
-                if file_metadata and file_metadata.get("is_agent_file") == "1":
-                    logger.debug(
-                        "Skipping update for agent-assigned file (read-only)",
-                        filename=filename,
-                        file_id=file_id,
-                    )
-                    continue
-
-                # Read current content from container
-                file_path = f"/mnt/data/{filename}"
-                content = sandbox_manager.get_file_content_from_sandbox(
-                    ctx.container, file_path
-                )
-
-                if content is None:
-                    # File may have been deleted - that's ok
-                    logger.debug(
-                        "Mounted file not found after execution",
-                        filename=filename,
-                    )
-                    continue
-
-                # Update file in storage
-                await self.file_service.update_file_content(
-                    session_id=file_session_id,
-                    file_id=file_id,
-                    content=content,
-                    state_hash=ctx.new_state_hash,
-                    execution_id=ctx.request_id,
-                )
-
-                logger.debug(
-                    "Updated mounted file content",
-                    filename=filename,
-                    size=len(content),
-                )
-
-            except Exception as e:
-                logger.warning(
-                    "Failed to update mounted file",
-                    filename=file_info.get("filename"),
-                    error=str(e),
-                )
+    # NOTE: `_update_mounted_files_content` was removed in favor of letting
+    # `_handle_generated_files` handle in-place edits. The old in-place-update
+    # path silently dropped edits in three common scenarios (cross-session
+    # mounted files, agent-uploaded files, read-only linked aliases), and
+    # because the response carried no signal that an edit had occurred,
+    # LibreChat had no way to track the new content for the next call. The
+    # new model: if user code modifies a mounted file, the runner detects
+    # the mtime/size change and surfaces it as a regular generated file in
+    # the current session. Each iteration produces a fresh file_id which
+    # LibreChat then references on the next call. See `runner.py:
+    # _detect_generated_files` and `SandboxInfo.mounted_file_stats`.
 
     def _normalize_args(self, args: Any) -> Optional[List[str]]:
         """Normalize args parameter to List[str] or None.
@@ -745,10 +671,18 @@ class ExecutionOrchestrator:
         # Normalize args from request
         normalized_args = self._normalize_args(ctx.request.args)
 
+        # Convert per-request timeout (ms) to seconds, clamped to server max.
+        timeout_seconds = (
+            math.ceil(ctx.request.timeout / 1000)
+            if ctx.request.timeout
+            else settings.max_execution_time
+        )
+        timeout_seconds = min(timeout_seconds, settings.max_execution_time)
+
         exec_request = ExecuteCodeRequest(
             code=ctx.request.code,
             language=ctx.request.lang,
-            timeout=settings.max_execution_time,
+            timeout=timeout_seconds,
             args=normalized_args,
         )
 
@@ -788,8 +722,10 @@ class ExecutionOrchestrator:
     async def _handle_generated_files(self, ctx: ExecutionContext) -> List[FileRef]:
         """Handle files generated during execution.
 
-        Links generated files with the post-execution state hash for
-        state-file restoration.
+        Preserves any subdirectory structure under `/mnt/data/` so files
+        like `/mnt/data/charts/foo.png` come back as `name="charts/foo.png"`
+        in the response. LibreChat (PR #12848) preserves these paths in its
+        own rendering — collapsing them here would break that.
         """
         generated = []
 
@@ -798,9 +734,44 @@ class ExecutionOrchestrator:
                 continue
 
             file_path = output.content
-            filename = file_path.split("/")[-1] if "/" in file_path else file_path
+            relative = (
+                file_path[len("/mnt/data/") :]
+                if file_path.startswith("/mnt/data/")
+                else file_path
+            )
 
-            if not filename or filename.startswith("."):
+            # Skip hidden files (any segment starting with `.`). Done on the
+            # raw path because sanitize_filename rewrites `.foo` to `_.foo`,
+            # which would defeat the check.
+            raw_segments = [s for s in relative.replace("\\", "/").split("/") if s]
+            if not raw_segments or any(s.startswith(".") for s in raw_segments):
+                continue
+
+            filename = OutputProcessor.sanitize_relative_path(relative)
+            if not filename or filename == "_":
+                continue
+
+            meta = output.metadata or {}
+
+            # Inherited files: untouched mounted files. Skip download and emit
+            # the original FileRef so clients can split "Generated" from
+            # "Available" in LLM prompts and avoid re-uploading.
+            if meta.get("inherited"):
+                generated.append(
+                    FileRef(
+                        id=meta["original_file_id"],
+                        name=filename,
+                        session_id=meta.get("original_session_id"),
+                        inherited=True,
+                        entity_id=meta.get("original_entity_id"),
+                    )
+                )
+                logger.debug(
+                    "Inherited file passed through",
+                    session_id=ctx.session_id,
+                    filename=filename,
+                    original_file_id=meta.get("original_file_id"),
+                )
                 continue
 
             try:
@@ -809,28 +780,29 @@ class ExecutionOrchestrator:
                     ctx.container, file_path
                 )
 
-                # Store the file with state linking information
                 file_id = await self.file_service.store_execution_output_file(
                     ctx.session_id,
                     filename,
                     file_content,
-                    execution_id=ctx.request_id,
-                    state_hash=ctx.new_state_hash,  # Link file to current state
                 )
 
-                generated.append(
-                    FileRef(
-                        id=file_id,
-                        name=filename,
-                        session_id=ctx.session_id,  # Include for cross-message persistence
-                    )
+                file_ref = FileRef(
+                    id=file_id,
+                    name=filename,
+                    session_id=ctx.session_id,  # Include for cross-message persistence
                 )
+                if meta.get("modified_from_id"):
+                    file_ref.modified_from = {
+                        "id": meta["modified_from_id"],
+                        "storage_session_id": meta.get("modified_from_session_id")
+                        or "",
+                    }
+                generated.append(file_ref)
                 logger.debug(
                     "Generated file stored",
                     session_id=ctx.session_id,
                     filename=filename,
                     file_id=file_id,
-                    state_hash=ctx.new_state_hash[:12] if ctx.new_state_hash else None,
                 )
 
             except Exception as e:

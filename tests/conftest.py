@@ -1,15 +1,10 @@
-"""Pytest configuration and shared fixtures."""
-
-import asyncio
-import pytest
-import pytest_asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
-from typing import AsyncGenerator, Generator
-import redis.asyncio as redis
-from minio import Minio
-from datetime import datetime, timezone
-from pathlib import Path
 import os
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import redis.asyncio as redis
 
 # Set test environment before importing config
 # These match the docker-compose infrastructure settings
@@ -17,17 +12,14 @@ import os
 os.environ.setdefault("API_KEY", "test-api-key-for-testing-12345")
 os.environ.setdefault("REDIS_HOST", "localhost")
 os.environ.setdefault("REDIS_PORT", "6379")
-os.environ.setdefault("MINIO_ENDPOINT", "localhost:9000")
-os.environ.setdefault("MINIO_ACCESS_KEY", "minioadmin")
-os.environ.setdefault("MINIO_SECRET_KEY", "minioadmin")
-os.environ.setdefault("MINIO_SECURE", "false")
+os.environ.setdefault("S3_ENDPOINT", "localhost:3900")
+os.environ.setdefault("S3_ACCESS_KEY", "GKminioadmin0000")
+os.environ.setdefault("S3_SECRET_KEY", "minioadminsecret")
+os.environ.setdefault("S3_SECURE", "false")
 
-from src.config import settings
 from src.services.session import SessionService
 from src.services.execution import CodeExecutionService
 from src.services.file import FileService
-from src.services.auth import AuthenticationService
-from src.models import Session, SessionCreate, SessionStatus
 
 
 @pytest.fixture
@@ -55,19 +47,17 @@ def mock_redis():
 
 
 @pytest.fixture
-def mock_minio():
-    """Mock MinIO client for testing."""
-    mock_client = MagicMock(spec=Minio)
+def mock_s3_client():
+    """Mock S3 client for testing."""
+    mock_client = MagicMock()
 
-    # Mock common MinIO operations
-    mock_client.bucket_exists.return_value = True
-    mock_client.make_bucket.return_value = None
-    mock_client.presigned_put_object.return_value = "https://example.com/upload"
-    mock_client.presigned_get_object.return_value = "https://example.com/download"
-    mock_client.stat_object.return_value = MagicMock(size=1024)
-    mock_client.put_object.return_value = None
-    mock_client.get_object.return_value = MagicMock()
-    mock_client.remove_object.return_value = None
+    mock_client.head_bucket.return_value = {}
+    mock_client.create_bucket.return_value = {}
+    mock_client.generate_presigned_url.return_value = "https://example.com/presigned"
+    mock_client.head_object.return_value = {"ContentLength": 1024}
+    mock_client.put_object.return_value = {}
+    mock_client.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=b""))}
+    mock_client.delete_object.return_value = {}
 
     return mock_client
 
@@ -123,39 +113,13 @@ def execution_service(mock_sandbox_manager):
 
 
 @pytest.fixture
-def file_service(mock_minio, mock_redis):
+def file_service(mock_s3_client, mock_redis):
     """Create FileService instance with mocked dependencies."""
-    with patch("src.services.file.Minio", return_value=mock_minio), patch(
-        "src.services.file.redis.Redis", return_value=mock_redis
+    with patch("src.config.s3.S3Config.make_client", return_value=mock_s3_client), patch(
+        "src.services.file.redis.from_url", return_value=mock_redis
     ):
         service = FileService()
         yield service
-
-
-@pytest.fixture
-def auth_service(mock_redis):
-    """Create AuthenticationService instance with mocked Redis."""
-    service = AuthenticationService(redis_client=mock_redis)
-    yield service
-
-
-@pytest.fixture
-def sample_session():
-    """Create a sample session for testing."""
-    return Session(
-        session_id="test-session-123",
-        status=SessionStatus.ACTIVE,
-        created_at=datetime.now(timezone.utc),
-        last_activity=datetime.now(timezone.utc),
-        expires_at=datetime.now(timezone.utc),
-        metadata={"entity_id": "test-entity"},
-    )
-
-
-@pytest.fixture
-def sample_session_create():
-    """Create a sample session creation request."""
-    return SessionCreate(metadata={"entity_id": "test-entity", "user_id": "test-user"})
 
 
 @pytest.fixture
@@ -169,11 +133,12 @@ def mock_settings():
         mock_settings.redis_url = None
         mock_settings.session_ttl_hours = 24
         mock_settings.session_cleanup_interval_minutes = 60
-        mock_settings.minio_endpoint = "localhost:9000"
-        mock_settings.minio_access_key = "test_key"
-        mock_settings.minio_secret_key = "test_secret"
-        mock_settings.minio_secure = False
-        mock_settings.minio_bucket = "test-bucket"
+        mock_settings.s3_endpoint = "localhost:3900"
+        mock_settings.s3_access_key = "test_key"
+        mock_settings.s3_secret_key = "test_secret"
+        mock_settings.s3_secure = False
+        mock_settings.s3_bucket = "test-bucket"
+        mock_settings.s3_region = "garage"
         mock_settings.api_key = "test-api-key-12345"
         mock_settings.max_execution_time = 30
         mock_settings.max_file_size_mb = 10
@@ -185,55 +150,6 @@ def mock_settings():
         )
 
         yield mock_settings
-
-
-@pytest.fixture
-def mock_container_stats():
-    """Mock container statistics."""
-    return {
-        "memory_usage_mb": 128.5,
-        "cpu_usage_percent": 15.2,
-        "network_io": {"rx_bytes": 1024, "tx_bytes": 512},
-    }
-
-
-@pytest.fixture
-def mock_execution_result():
-    """Mock execution result."""
-    return {
-        "exit_code": 0,
-        "stdout": "Hello, World!",
-        "stderr": "",
-        "execution_time_ms": 150,
-        "memory_peak_mb": 64.2,
-    }
-
-
-# Async fixtures for services that need async initialization
-@pytest_asyncio.fixture
-async def async_session_service(mock_redis):
-    """Async fixture for SessionService."""
-    service = SessionService(redis_client=mock_redis)
-    yield service
-    await service.close()
-
-
-@pytest_asyncio.fixture
-async def async_file_service(mock_minio, mock_redis):
-    """Async fixture for FileService."""
-    with patch("src.services.file.Minio", return_value=mock_minio), patch(
-        "src.services.file.redis.Redis", return_value=mock_redis
-    ):
-        service = FileService()
-        yield service
-        await service.close()
-
-
-@pytest_asyncio.fixture
-async def async_auth_service(mock_redis):
-    """Async fixture for AuthenticationService."""
-    service = AuthenticationService(redis_client=mock_redis)
-    yield service
 
 
 # ============================================================================
@@ -256,9 +172,30 @@ def auth_headers():
     return {"x-api-key": "test-api-key-for-testing-12345"}
 
 
-@pytest.fixture
-def unique_session_id():
-    """Generate unique session ID for test isolation."""
-    import uuid
+def pytest_collection_modifyitems(config, items):
+    """Apply shared markers based on the suite layer."""
+    contract_only_files = (
+        "tests/integration/test_api_contracts.py",
+        "tests/integration/test_librechat_compat.py",
+        "tests/integration/test_programmatic_api.py",
+        "tests/integration/test_state_api.py",
+    )
+    slow_files = (
+        "tests/functional/test_client_replay.py",
+        "tests/functional/test_concurrent_file_exec.py",
+        "tests/functional/test_generated_artifacts.py",
+        "tests/functional/test_mounted_file_edits.py",
+        "tests/functional/test_timing.py",
+    )
+    client_replay_files = ("tests/functional/test_client_replay.py",)
 
-    return f"test-session-{uuid.uuid4().hex[:8]}"
+    for item in items:
+        path = Path(str(item.fspath)).as_posix()
+        if "/tests/functional/" in path or path.startswith("tests/functional/"):
+            item.add_marker(pytest.mark.live_api)
+        if path.endswith(contract_only_files):
+            item.add_marker(pytest.mark.contract_only)
+        if path.endswith(slow_files):
+            item.add_marker(pytest.mark.slow)
+        if path.endswith(client_replay_files):
+            item.add_marker(pytest.mark.client_replay)

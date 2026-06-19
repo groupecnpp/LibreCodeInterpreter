@@ -8,7 +8,9 @@ information or actions from the outside world.
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, validator
+
+SUPPORTED_PTC_LANGUAGES = {"py", "bash"}
 
 
 class PTCToolDefinition(BaseModel):
@@ -45,6 +47,27 @@ class PTCToolResult(BaseModel):
     )
 
 
+class PTCFileInput(BaseModel):
+    """File payload for PTC initial execution.
+
+    Matches the LibreChat/librechat-agents CodeEnvFile shape:
+    {storage_session_id, id, name}
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., description="File identifier")
+    name: str = Field(..., description="Original filename for the referenced file")
+    session_id: str = Field(
+        ...,
+        description="Source session for a referenced file",
+        validation_alias=AliasChoices("storage_session_id", "session_id"),
+    )
+    resource_id: Optional[str] = None
+    kind: Optional[str] = None
+    version: Optional[int] = None
+
+
 class ProgrammaticExecRequest(BaseModel):
     """Request model for POST /exec/programmatic.
 
@@ -55,12 +78,28 @@ class ProgrammaticExecRequest(BaseModel):
 
     # Initial execution fields
     code: Optional[str] = Field(
-        default=None, description="Python code to execute (initial request)"
+        default=None, description="Code to execute (initial request)"
+    )
+    lang: str = Field(
+        default="py",
+        description=(
+            "Language for the PTC sandbox: 'py' (default) or 'bash'. "
+            "LibreChat's BashProgrammaticToolCalling tool sends 'bash'."
+        ),
     )
     tools: List[PTCToolDefinition] = Field(
         default_factory=list,
         description="Tools available to the code (initial request)",
     )
+
+    @validator("lang")
+    def _validate_lang(cls, v: str) -> str:
+        if v not in SUPPORTED_PTC_LANGUAGES:
+            raise ValueError(
+                f"lang must be one of {sorted(SUPPORTED_PTC_LANGUAGES)}, got {v!r}"
+            )
+        return v
+
     session_id: Optional[str] = Field(
         default=None, description="Optional session ID for continuity"
     )
@@ -72,10 +111,14 @@ class ProgrammaticExecRequest(BaseModel):
         pattern=r"^[A-Za-z0-9_-]+$",
     )
     timeout: Optional[int] = Field(
-        default=None, description="Execution timeout in seconds"
+        default=None,
+        description="Execution timeout in milliseconds",
+        ge=1000,
+        le=300000,
     )
-    files: List[Dict[str, Any]] = Field(
-        default_factory=list, description="Files to mount in sandbox"
+    files: List[PTCFileInput] = Field(
+        default_factory=list,
+        description="Referenced prior-session files to mount in the sandbox",
     )
 
     # Continuation fields

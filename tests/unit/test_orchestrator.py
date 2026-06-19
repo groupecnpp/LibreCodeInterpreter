@@ -2,7 +2,7 @@
 
 import pytest
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
+from unittest.mock import AsyncMock
 
 from src.services.orchestrator import ExecutionOrchestrator, ExecutionContext
 from src.models.exec import ExecRequest, FileRef
@@ -48,7 +48,8 @@ def mock_file_service():
     service = AsyncMock()
     service.get_file_info = AsyncMock(return_value=None)
     service.list_files = AsyncMock(return_value=[])
-    service._get_file_metadata = AsyncMock(return_value=None)
+    service.get_file_metadata = AsyncMock(return_value=None)
+    service.link_file_into_session = AsyncMock(return_value=None)
     return service
 
 
@@ -81,7 +82,6 @@ class TestMountFiles:
         result = await orchestrator._mount_files(ctx)
 
         assert result == []
-        assert ctx.mounted_file_refs is None
 
     @pytest.mark.asyncio
     async def test_mount_files_with_session_id_auto_mounts(
@@ -109,6 +109,12 @@ class TestMountFiles:
                 ),
             ]
         )
+        mock_file_service.get_file_metadata = AsyncMock(
+            side_effect=[
+                {"type": "upload"},
+                {"type": "output"},
+            ]
+        )
 
         request = ExecRequest(code="print('hello')", lang="py")
         ctx = ExecutionContext(
@@ -128,10 +134,6 @@ class TestMountFiles:
         assert result[1]["filename"] == "output.png"
         assert result[1]["session_id"] == "test-session-123"
 
-        # Verify file refs were tracked for state linking
-        assert ctx.mounted_file_refs is not None
-        assert len(ctx.mounted_file_refs) == 2
-
     @pytest.mark.asyncio
     async def test_mount_files_empty_session(self, orchestrator, mock_file_service):
         """When session_id exists but session has no files, should return empty list."""
@@ -147,34 +149,44 @@ class TestMountFiles:
         result = await orchestrator._mount_files(ctx)
 
         assert result == []
-        assert ctx.mounted_file_refs == []
 
     @pytest.mark.asyncio
     async def test_mount_files_explicit_files_takes_precedence(
         self, orchestrator, mock_file_service
     ):
-        """When explicit files provided, should use those instead of auto-mount."""
+        """Explicit files should win over current-session files with the same name."""
         from src.models.exec import RequestFile
 
-        # Setup: explicit file
         mock_file_service.get_file_info = AsyncMock(
             return_value=FileInfo(
                 file_id="explicit-file",
-                filename="explicit.txt",
+                filename="report.csv",
                 size=50,
                 content_type="text/plain",
                 created_at=datetime.now(),
-                path="/mnt/data/explicit.txt",
+                path="/mnt/data/report.csv",
             )
         )
-        mock_file_service.list_files = AsyncMock(return_value=[])
+        mock_file_service.list_files = AsyncMock(
+            return_value=[
+                FileInfo(
+                    file_id="native-file",
+                    filename="report.csv",
+                    size=60,
+                    content_type="text/csv",
+                    created_at=datetime.now(),
+                    path="/mnt/data/report.csv",
+                ),
+            ]
+        )
+        mock_file_service.get_file_metadata = AsyncMock(return_value={"type": "upload"})
 
         request = ExecRequest(
             code="print('hello')",
             lang="py",
             files=[
                 RequestFile(
-                    id="explicit-file", session_id="other-session", name="explicit.txt"
+                    id="explicit-file", session_id="other-session", name="report.csv"
                 ),
             ],
         )
@@ -186,14 +198,19 @@ class TestMountFiles:
 
         result = await orchestrator._mount_files(ctx)
 
-        # Verify only explicit file was mounted
+        # Verify only the explicit file wins for the mounted filename
         assert len(result) == 1
         assert result[0]["file_id"] == "explicit-file"
-        assert result[0]["filename"] == "explicit.txt"
+        assert result[0]["filename"] == "report.csv"
         assert result[0]["session_id"] == "other-session"  # Uses file's session_id
 
-        # Verify get_file_info was called, not list_files for auto-mount
+        # Verify cross-session explicit files are linked into the current session
         mock_file_service.get_file_info.assert_called_once()
+        mock_file_service.link_file_into_session.assert_called_once_with(
+            "test-session-123",
+            "other-session",
+            "explicit-file",
+        )
 
 
 class TestAutoMountSessionFiles:
@@ -214,6 +231,7 @@ class TestAutoMountSessionFiles:
                 ),
             ]
         )
+        mock_file_service.get_file_metadata = AsyncMock(return_value={"type": "upload"})
 
         request = ExecRequest(code="print('hello')", lang="py")
         ctx = ExecutionContext(
@@ -227,8 +245,10 @@ class TestAutoMountSessionFiles:
         assert len(result) == 1
 
     @pytest.mark.asyncio
-    async def test_auto_mount_tracks_file_refs(self, orchestrator, mock_file_service):
-        """Auto-mount should track file refs for state linking."""
+    async def test_auto_mount_returns_session_files(
+        self, orchestrator, mock_file_service
+    ):
+        """Auto-mount should return session files ready for mounting."""
         mock_file_service.list_files = AsyncMock(
             return_value=[
                 FileInfo(
@@ -241,6 +261,7 @@ class TestAutoMountSessionFiles:
                 ),
             ]
         )
+        mock_file_service.get_file_metadata = AsyncMock(return_value={"type": "upload"})
 
         request = ExecRequest(code="print('hello')", lang="py")
         ctx = ExecutionContext(
@@ -249,11 +270,51 @@ class TestAutoMountSessionFiles:
             session_id="test-session-123",
         )
 
-        await orchestrator._auto_mount_session_files(ctx)
+        result = await orchestrator._auto_mount_session_files(ctx)
 
-        assert ctx.mounted_file_refs == [
-            {"session_id": "test-session-123", "file_id": "file-1"},
+        assert result == [
+            {
+                "file_id": "file-1",
+                "filename": "data.csv",
+                "path": "/mnt/data/data.csv",
+                "size": 100,
+                "session_id": "test-session-123",
+                "is_linked_input": False,
+                "is_read_only": False,
+            }
         ]
+
+    @pytest.mark.asyncio
+    async def test_auto_mount_marks_linked_input_aliases(
+        self, orchestrator, mock_file_service
+    ):
+        """Auto-mount should flag linked-input aliases for precedence and read-only handling."""
+        mock_file_service.list_files = AsyncMock(
+            return_value=[
+                FileInfo(
+                    file_id="linked-file",
+                    filename="report.csv",
+                    size=100,
+                    content_type="text/csv",
+                    created_at=datetime.now(),
+                    path="/report.csv",
+                ),
+            ]
+        )
+        mock_file_service.get_file_metadata = AsyncMock(
+            return_value={"type": "linked_input", "is_read_only": "1"}
+        )
+
+        request = ExecRequest(code="print('hello')", lang="py")
+        ctx = ExecutionContext(
+            request=request,
+            request_id="test-123",
+            session_id="test-session-123",
+        )
+
+        result = await orchestrator._auto_mount_session_files(ctx)
+
+        assert result[0]["is_linked_input"] is True
 
 
 class TestFileRefResponse:
@@ -348,9 +409,7 @@ class TestAgentFileSessionIsolation:
             lang="py",
             user_id="userA",
             files=[
-                RequestFile(
-                    id="file-1", session_id="user-session-S2", name="data.csv"
-                ),
+                RequestFile(id="file-1", session_id="user-session-S2", name="data.csv"),
             ],
         )
         ctx = ExecutionContext(request=request, request_id="test-isolation-2")
@@ -386,9 +445,7 @@ class TestAgentFileSessionIsolation:
             lang="py",
             user_id="userB",  # Different user
             files=[
-                RequestFile(
-                    id="file-1", session_id="user-session-S2", name="data.csv"
-                ),
+                RequestFile(id="file-1", session_id="user-session-S2", name="data.csv"),
             ],
         )
         ctx = ExecutionContext(request=request, request_id="test-isolation-3")
@@ -461,9 +518,7 @@ class TestExplicitFileMounting:
     """Tests for explicit file mounting behavior."""
 
     @pytest.mark.asyncio
-    async def test_explicit_mount_files(
-        self, orchestrator, mock_file_service
-    ):
+    async def test_explicit_mount_files(self, orchestrator, mock_file_service):
         """Explicit mount should mount requested files."""
         from src.models.exec import RequestFile
 
@@ -577,3 +632,271 @@ class TestExplicitFileMounting:
         result = await orchestrator._mount_explicit_files(ctx)
 
         assert len(result) == 0
+
+
+class TestExecuteCodeTimeout:
+    """Per-request timeout (ms) → execution timeout (s), clamped to server max.
+
+    Implementation lives in `_execute_code` at orchestrator.py:661+. We patch
+    the execution service to capture the constructed `ExecuteCodeRequest` and
+    assert on its `timeout` (seconds)."""
+
+    @pytest.mark.asyncio
+    async def test_timeout_ms_to_seconds_with_ceil(self, orchestrator):
+        from types import SimpleNamespace
+        from src.models.execution import CodeExecution, ExecutionStatus
+        from src.models.exec import ExecRequest
+
+        captured = {}
+
+        async def _capture(session_id, exec_request, mounted_files, **kwargs):
+            captured["request"] = exec_request
+            return (
+                CodeExecution(
+                    execution_id="x",
+                    session_id="s",
+                    code="",
+                    language="py",
+                    status=ExecutionStatus.COMPLETED,
+                    outputs=[],
+                    started_at=datetime.now(),
+                ),
+                SimpleNamespace(),
+                None,
+                None,
+                None,
+            )
+
+        orchestrator.execution_service.execute_code = _capture
+
+        ctx = ExecutionContext(
+            request=ExecRequest(code="x", lang="py", timeout=5000),
+            request_id="r",
+            session_id="s",
+        )
+        await orchestrator._execute_code(ctx)
+        # 5000 ms == 5 s exactly.
+        assert captured["request"].timeout == 5
+
+    @pytest.mark.asyncio
+    async def test_timeout_ms_ceil_for_non_integer_seconds(self, orchestrator):
+        from types import SimpleNamespace
+        from src.models.execution import CodeExecution, ExecutionStatus
+        from src.models.exec import ExecRequest
+
+        captured = {}
+
+        async def _capture(session_id, exec_request, mounted_files, **kwargs):
+            captured["request"] = exec_request
+            return (
+                CodeExecution(
+                    execution_id="x",
+                    session_id="s",
+                    code="",
+                    language="py",
+                    status=ExecutionStatus.COMPLETED,
+                    outputs=[],
+                    started_at=datetime.now(),
+                ),
+                SimpleNamespace(),
+                None,
+                None,
+                None,
+            )
+
+        orchestrator.execution_service.execute_code = _capture
+        # 4500 ms → ceil(4.5) == 5
+        ctx = ExecutionContext(
+            request=ExecRequest(code="x", lang="py", timeout=4500),
+            request_id="r",
+            session_id="s",
+        )
+        await orchestrator._execute_code(ctx)
+        assert captured["request"].timeout == 5
+
+    @pytest.mark.asyncio
+    async def test_timeout_none_uses_server_default(self, orchestrator):
+        from types import SimpleNamespace
+        from src.config import settings
+        from src.models.execution import CodeExecution, ExecutionStatus
+        from src.models.exec import ExecRequest
+
+        captured = {}
+
+        async def _capture(session_id, exec_request, mounted_files, **kwargs):
+            captured["request"] = exec_request
+            return (
+                CodeExecution(
+                    execution_id="x",
+                    session_id="s",
+                    code="",
+                    language="py",
+                    status=ExecutionStatus.COMPLETED,
+                    outputs=[],
+                    started_at=datetime.now(),
+                ),
+                SimpleNamespace(),
+                None,
+                None,
+                None,
+            )
+
+        orchestrator.execution_service.execute_code = _capture
+
+        ctx = ExecutionContext(
+            request=ExecRequest(code="x", lang="py"),
+            request_id="r",
+            session_id="s",
+        )
+        await orchestrator._execute_code(ctx)
+        assert captured["request"].timeout == settings.max_execution_time
+
+    @pytest.mark.asyncio
+    async def test_timeout_clamped_to_server_max(self, orchestrator, monkeypatch):
+        """The pydantic validator caps `timeout` at 300000 ms == 300 s. The
+        orchestrator must additionally clamp to `settings.max_execution_time`
+        so a client can't exceed the per-server cap."""
+        from types import SimpleNamespace
+        from src.config import settings
+        from src.models.execution import CodeExecution, ExecutionStatus
+        from src.models.exec import ExecRequest
+
+        # Force the server max well below the validator's upper bound so
+        # we can observe clamping.
+        monkeypatch.setattr(settings, "max_execution_time", 10)
+
+        captured = {}
+
+        async def _capture(session_id, exec_request, mounted_files, **kwargs):
+            captured["request"] = exec_request
+            return (
+                CodeExecution(
+                    execution_id="x",
+                    session_id="s",
+                    code="",
+                    language="py",
+                    status=ExecutionStatus.COMPLETED,
+                    outputs=[],
+                    started_at=datetime.now(),
+                ),
+                SimpleNamespace(),
+                None,
+                None,
+                None,
+            )
+
+        orchestrator.execution_service.execute_code = _capture
+
+        ctx = ExecutionContext(
+            request=ExecRequest(code="x", lang="py", timeout=300000),
+            request_id="r",
+            session_id="s",
+        )
+        await orchestrator._execute_code(ctx)
+        assert captured["request"].timeout == 10
+
+
+class TestHandleGeneratedFilesNestedPaths:
+    """Tests that _handle_generated_files preserves subdirectory paths
+    (LibreChat PR #12848 expects e.g. name='charts/foo.png')."""
+
+    async def test_nested_path_preserved_in_fileref_name(
+        self, orchestrator, mock_file_service
+    ):
+        from src.models.exec import ExecRequest
+
+        # Mock the helper that pulls bytes out of the container.
+        orchestrator._get_file_from_container = AsyncMock(return_value=b"data")
+        mock_file_service.store_execution_output_file = AsyncMock(return_value="fid-1")
+
+        request = ExecRequest(code="print()", lang="py")
+
+        # Build a minimal execution stub with a single file output. Use a SimpleNamespace
+        # so we don't depend on the full CodeExecution constructor surface.
+        from types import SimpleNamespace
+        from src.models import OutputType
+
+        execution = SimpleNamespace(
+            outputs=[
+                SimpleNamespace(
+                    type=OutputType.FILE,
+                    content="/mnt/data/charts/foo.png",
+                    metadata=None,
+                )
+            ]
+        )
+        ctx = ExecutionContext(
+            request=request,
+            request_id="r1",
+            session_id="sess-abc",
+            execution=execution,
+            container=SimpleNamespace(),
+        )
+
+        refs = await orchestrator._handle_generated_files(ctx)
+
+        assert len(refs) == 1
+        assert refs[0].name == "charts/foo.png"
+        # Storage call uses the same nested path as the FileRef name.
+        mock_file_service.store_execution_output_file.assert_awaited_once()
+        args = mock_file_service.store_execution_output_file.call_args
+        assert args.args[1] == "charts/foo.png"
+
+    async def test_top_level_path_unchanged(self, orchestrator, mock_file_service):
+        from src.models.exec import ExecRequest
+        from types import SimpleNamespace
+        from src.models import OutputType
+
+        orchestrator._get_file_from_container = AsyncMock(return_value=b"data")
+        mock_file_service.store_execution_output_file = AsyncMock(return_value="fid")
+
+        execution = SimpleNamespace(
+            outputs=[
+                SimpleNamespace(
+                    type=OutputType.FILE,
+                    content="/mnt/data/foo.png",
+                    metadata=None,
+                )
+            ]
+        )
+        ctx = ExecutionContext(
+            request=ExecRequest(code="print()", lang="py"),
+            request_id="r1",
+            session_id="s",
+            execution=execution,
+            container=SimpleNamespace(),
+        )
+
+        refs = await orchestrator._handle_generated_files(ctx)
+
+        assert len(refs) == 1
+        assert refs[0].name == "foo.png"
+
+    async def test_hidden_basename_skipped(self, orchestrator, mock_file_service):
+        from src.models.exec import ExecRequest
+        from types import SimpleNamespace
+        from src.models import OutputType
+
+        orchestrator._get_file_from_container = AsyncMock(return_value=b"data")
+        mock_file_service.store_execution_output_file = AsyncMock(return_value="fid")
+
+        # Subdirectory is fine, but file basename starts with `.` -> skip.
+        execution = SimpleNamespace(
+            outputs=[
+                SimpleNamespace(
+                    type=OutputType.FILE,
+                    content="/mnt/data/charts/.hidden.png",
+                    metadata=None,
+                )
+            ]
+        )
+        ctx = ExecutionContext(
+            request=ExecRequest(code="print()", lang="py"),
+            request_id="r1",
+            session_id="s",
+            execution=execution,
+            container=SimpleNamespace(),
+        )
+
+        refs = await orchestrator._handle_generated_files(ctx)
+        assert refs == []

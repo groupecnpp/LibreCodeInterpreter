@@ -172,7 +172,7 @@ class TestSessionIsolation:
         )
         assert upload.status_code == 200
         upload_data = upload.json()
-        upload_session = upload_data["session_id"]
+        upload_session = upload_data["storage_session_id"]
         file_id = upload_data["files"][0]["fileId"]
         filename = upload_data["files"][0]["filename"]
 
@@ -187,7 +187,7 @@ class TestSessionIsolation:
                 "files": [
                     {
                         "id": file_id,
-                        "session_id": upload_session,
+                        "storage_session_id": upload_session,
                         "name": filename,
                     }
                 ],
@@ -208,7 +208,7 @@ class TestSessionIsolation:
                 "files": [
                     {
                         "id": file_id,
-                        "session_id": upload_session,
+                        "storage_session_id": upload_session,
                         "name": filename,
                     }
                 ],
@@ -219,16 +219,10 @@ class TestSessionIsolation:
         assert "shared content" in r_b.json()["stdout"]
 
         # Neither user should reuse the upload session
-        assert session_a != upload_session, (
-            "User A should not reuse the upload session"
-        )
-        assert session_b != upload_session, (
-            "User B should not reuse the upload session"
-        )
+        assert session_a != upload_session, "User A should not reuse the upload session"
+        assert session_b != upload_session, "User B should not reuse the upload session"
         # Each user should get a different session
-        assert session_a != session_b, (
-            "Different users should get different sessions"
-        )
+        assert session_a != session_b, "Different users should get different sessions"
 
 
 class TestStatePersistence:

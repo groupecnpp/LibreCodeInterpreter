@@ -2,13 +2,13 @@
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![CI Status](https://github.com/usnavy13/LibreCodeInterpreter/actions/workflows/lint.yml/badge.svg)](https://github.com/usnavy13/LibreCodeInterpreter/actions/workflows/lint.yml)
+[![CI Status](https://github.com/usnavy13/LibreCodeInterpreter/actions/workflows/ci.yml/badge.svg)](https://github.com/usnavy13/LibreCodeInterpreter/actions/workflows/ci.yml)
 
 A secure, open-source code interpreter API that provides sandboxed code execution using nsjail for isolation. Compatible with LibreChat's Code Interpreter API.
 
 ## Quick Start
 
-Get up and running in minutes by building the execution environment.
+Most users should run the published Docker image from GHCR. You do not need to build the application locally, and the published image supports both `amd64` and `arm64`.
 
 1. **Clone the repository**
 
@@ -21,25 +21,97 @@ Get up and running in minutes by building the execution environment.
 
    ```bash
    cp .env.example .env
-   # The default settings work out-of-the-box for local development
+   # The default settings work out-of-the-box for local usage
    ```
 
-3. **Build the unified Docker image**
+3. **Pull and start the stack**
 
    ```bash
-   docker build -t code-interpreter:nsjail .
-   ```
-
-   This builds a single image containing all 13 language runtimes and nsjail for sandboxed execution.
-
-4. **Start the API**
-
-   ```bash
+   docker compose pull
    docker compose up -d
+   ```
+
+   By default this uses `ghcr.io/usnavy13/librecodeinterpreter:main`. To pin a different published tag:
+
+   ```bash
+   API_IMAGE=ghcr.io/usnavy13/librecodeinterpreter:<tag> docker compose up -d
+   ```
+
+4. **Verify the API**
+
+   ```bash
+   curl http://localhost:8000/health
    ```
 
 The API will be available at `http://localhost:8000`.
 Visit `http://localhost:8000/docs` for the interactive API documentation.
+
+To enable HTTPS, set `PORT`, `ENABLE_HTTPS`, `SSL_CERTS_PATH`, `SSL_CERT_FILE`, and `SSL_KEY_FILE` in `.env`. `SSL_CERTS_PATH` is the host path mounted into the container at `/app/ssl`, while `SSL_CERT_FILE` and `SSL_KEY_FILE` must point to the certificate files inside the container. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#sslhttps-configuration).
+
+### Common Consumer Commands
+
+```bash
+# View API logs
+docker compose logs -f api
+
+# Stop the stack
+docker compose down
+
+# Update to the latest published image
+docker compose pull
+docker compose up -d
+```
+
+### Published Image Channels
+
+The project publishes two app-image channels:
+
+- `ghcr.io/usnavy13/librecodeinterpreter`
+  - stable branch tags: `main`, `latest`
+  - immutable build tags: `sha-<commit>`, release tags like `v1.2.3`
+- `ghcr.io/usnavy13/librecodeinterpreter-dev`
+  - development branch tags: `dev`, `latest`
+  - immutable build tags: `sha-<commit>`
+
+`docker-compose.yml` is pinned to the stable package by default:
+
+```yaml
+image: ${API_IMAGE:-ghcr.io/usnavy13/librecodeinterpreter:main}
+```
+
+### Use A Local Override File
+
+If you want to pull the current `dev` image or build from your working tree without changing tracked compose files, use a local override. Compose auto-merges `docker-compose.override.yml` on top of `docker-compose.yml`, so no extra `-f` flags are needed.
+
+1. Copy the example override:
+
+   ```bash
+   cp docker-compose.override.example.yml docker-compose.override.yml
+   ```
+
+2. Bring the stack up:
+
+   ```bash
+   docker compose pull
+   docker compose up -d
+   ```
+
+The checked-in example defaults to `ghcr.io/usnavy13/librecodeinterpreter-dev:latest`. To build from your local checkout instead, edit `docker-compose.override.yml` and switch to the commented `build:` block. In that case, skip `pull` and run:
+
+```bash
+docker compose up --build -d
+```
+
+## Build From Source
+
+If you are developing locally or need to customize the image:
+
+```bash
+docker build --target app -t code-interpreter:nsjail .
+API_IMAGE=code-interpreter:nsjail docker compose up -d
+```
+
+The Dockerfile keeps `runtime-core` and `runtime-r` as internal build stages, but only the unified `app` image is published for deployment.
 
 ## Admin Dashboard
 
@@ -49,7 +121,7 @@ A built-in admin dashboard is available at `http://localhost:8000/admin-dashboar
 
 - **Overview**: Real-time execution metrics, success rates, and performance graphs
 - **API Keys**: Create, view, and manage API keys with rate limiting
-- **System Health**: Monitor Redis, MinIO, and sandbox pool status
+- **System Health**: Monitor Redis, S3 storage, and sandbox pool status
 
 The dashboard requires the master API key for authentication.
 
@@ -63,9 +135,9 @@ The dashboard requires the master API key for authentication.
 - **Programmatic Tool Calling (PTC)**: Enables AI agents to execute code that invokes external tools mid-execution via `POST /exec/programmatic`, with multi-round continuation support
 - **File Management**: Upload, download, and manage files within execution sessions
 - **Session Management**: Redis-based session handling with automatic cleanup
-- **S3-Compatible Storage**: MinIO integration for persistent file storage
+- **S3-Compatible Storage**: Garage (S3-compatible) integration for persistent file storage
 - **Authentication**: API key-based authentication for secure access
-- **HTTPS/SSL Support**: Optional SSL/TLS encryption with automatic HTTP to HTTPS redirection
+- **HTTPS/SSL Support**: Optional in-container SSL/TLS termination
 - **Health Monitoring**: Comprehensive health check endpoints for all dependencies
 - **Metrics Collection**: Execution and API metrics for monitoring and debugging
 - **Unicode Support**: Full Unicode filename support in file downloads
@@ -111,7 +183,7 @@ The service is highly configurable via environment variables.
 | Category      | Description                                 |
 | ------------- | ------------------------------------------- |
 | **API**       | Host, port, and security settings.          |
-| **Storage**   | Redis and MinIO/S3 connection details.      |
+| **Storage**   | Redis and S3 (Garage / MinIO / AWS) connection details. |
 | **Resources** | Per-execution memory, CPU, and time limits. |
 | **Pools**     | Sandbox pool sizing and warmup settings.    |
 
@@ -128,6 +200,15 @@ pytest tests/unit/
 ```
 
 For comprehensive testing details, see [TESTING.md](docs/TESTING.md).
+
+## CI/CD
+
+GitHub Actions is split into two workflows:
+
+- `ci.yml`: PR validation — static analysis (flake8, black, mypy, bandit), unit tests, and integration tests
+- `release.yml`: publishes multi-arch app images for `main`, `dev`, and release tags
+
+Published images use native `amd64` and `arm64` builds and are exposed as separate stable and dev GHCR packages.
 
 ## Security
 
@@ -146,6 +227,10 @@ Please see [SECURITY.md](docs/SECURITY.md) for our security policy and reporting
 ## Contributing
 
 We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for details on how to get started, our code of conduct, and the pull request process.
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=usnavy13/LibreCodeInterpreter&type=Date)](https://star-history.com/#usnavy13/LibreCodeInterpreter&Date)
 
 ## License
 

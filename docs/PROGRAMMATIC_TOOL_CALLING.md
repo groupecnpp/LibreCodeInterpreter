@@ -6,9 +6,11 @@
 
 ## Overview
 
-Programmatic Tool Calling enables Python code to orchestrate multiple agent tools within a single execution. Instead of the LLM making individual tool calls one at a time, it writes Python code that calls multiple tools, processes results, uses loops/conditionals, and runs tools in parallel.
+Programmatic Tool Calling enables sandboxed code (Python or bash) to orchestrate multiple agent tools within a single execution. Instead of the LLM making individual tool calls one at a time, it writes code that calls multiple tools, processes results, uses loops/conditionals, and runs tools in parallel.
 
 **Key Benefit**: Reduces LLM round-trips and token usage by letting code handle complex multi-tool workflows.
+
+**Languages supported**: Python (default, via `docker/ptc_server.py`) and bash (via `docker/ptc_bash_server.py`). The bash server uses two FIFOs so user shell code can call a tool with `tool_name '{"arg":"..."}'` and read the JSON response from stdout.
 
 ---
 
@@ -59,7 +61,7 @@ interface ProgrammaticExecutionRequest {
   tools: LCTool[]; // Filtered tool definitions
   session_id?: string; // Optional: for file persistence
   timeout?: number; // 1000-300000ms (default: 60000)
-  files?: CodeEnvFile[]; // Optional: files from previous session
+  files?: CodeEnvFile[]; // Optional: initial sandbox files
 }
 
 interface LCTool {
@@ -74,6 +76,9 @@ interface CodeEnvFile {
   session_id: string; // Source session
 }
 ```
+
+The public timeout contract is milliseconds. The backend converts that value to
+seconds internally before invoking the sandbox executor.
 
 ### Response - Tool Call Required
 
@@ -230,6 +235,8 @@ The Python execution environment must:
 2. **Inject tool stubs** - Tools become async functions that trigger pause
 3. **Capture stdout/stderr** - Buffer output across round-trips
 4. **Handle imports** - Pre-import common libraries
+5. **Resolve `CodeEnvFile` references server-side** - Prior-session files must be
+   fetched by `{ session_id, id, name }` and mounted into `/mnt/data`
 
 ### 3. Sandbox Lifecycle
 
@@ -239,6 +246,7 @@ Unlike `/exec`, sandboxes for programmatic execution must:
 - Have **longer TTL** (match request timeout, up to 5 minutes)
 - Be **cleaned up** on completion, error, or timeout
 - Support **session file access** at `/mnt/data/`
+- Accept only LibreChat `CodeEnvFile` references for prior-session files
 
 ### 4. Round-Trip Limits
 
@@ -512,17 +520,16 @@ async def retrieve_execution_state(execution_id: str) -> PausedExecution:
 3. **Monitoring**: Metrics for round-trips, timeouts, errors
 4. **Load testing**: Concurrent multi-round executions
 
-### Estimated Scope
+### Implementation Map (current code)
 
-| Component               | Files to Create/Modify                            |
-| ----------------------- | ------------------------------------------------- |
-| API endpoint            | `src/api/programmatic.py` (new)                   |
-| Request/Response models | `src/models/programmatic.py` (new)                |
-| Execution orchestrator  | `src/services/programmatic_orchestrator.py` (new) |
-| State management        | `src/services/continuation.py` (new)              |
-| Python wrapper          | `src/services/execution/python_wrapper.py` (new)  |
-| Tool stub generator     | `src/services/execution/tool_stubs.py` (new)      |
-| Tests                   | `tests/integration/test_programmatic.py` (new)    |
+| Component                     | File                                                |
+| ----------------------------- | --------------------------------------------------- |
+| API endpoint                  | `src/api/programmatic.py`                           |
+| Request/Response models       | `src/models/programmatic.py`                        |
+| Execution + continuation svc  | `src/services/programmatic.py` (`ProgrammaticService`, `PausedContext`) |
+| In-sandbox PTC server (Python)| `docker/ptc_server.py`                              |
+| In-sandbox PTC server (Bash)  | `docker/ptc_bash_server.py`                         |
+| Live tests                    | `tests/functional/test_client_replay.py`            |
 
 ---
 

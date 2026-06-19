@@ -1,18 +1,9 @@
 """
-LibreChat Compatibility Tests - Strict Acceptance Tests
+LibreChat request/response contract tests.
 
-This test suite verifies EXACT LibreChat API compatibility by testing only
-what LibreChat actually sends and expects. These tests serve as acceptance
-criteria for LibreChat integration.
-
-Source of truth:
-- @librechat/agents package: src/tools/CodeExecutor.ts
-- LibreChat API: api/server/services/Files/Code/crud.js, process.js
-
-Test approach:
-- Mock ExecutionOrchestrator.execute() to return ExecResponse directly
-- Tests verify the API contract, not internal implementation
-- Only tests actual LibreChat behavior, no backward compatibility tests
+These are fast in-process checks for the wire contract only. They intentionally
+mock the orchestrator and are not the source of truth for end-to-end client
+compatibility; the live replay coverage lives under tests/functional/.
 """
 
 import pytest
@@ -117,7 +108,7 @@ class TestLibreChatExecRequest:
             "files": [
                 {
                     "id": "file-svc-abc123",
-                    "session_id": "sess_xyz789",
+                    "storage_session_id": "sess_xyz789",
                     "name": "data.csv",
                 }
             ],
@@ -137,9 +128,9 @@ class TestLibreChatExecRequest:
             "code": "import os; print(os.listdir('.'))",
             "lang": "py",
             "files": [
-                {"id": "file-1", "session_id": "sess-1", "name": "file1.txt"},
-                {"id": "file-2", "session_id": "sess-2", "name": "file2.txt"},
-                {"id": "file-3", "session_id": "sess-3", "name": "file3.csv"},
+                {"id": "file-1", "storage_session_id": "sess-1", "name": "file1.txt"},
+                {"id": "file-2", "storage_session_id": "sess-2", "name": "file2.txt"},
+                {"id": "file-3", "storage_session_id": "sess-3", "name": "file3.csv"},
             ],
         }
 
@@ -172,11 +163,12 @@ class TestLibreChatExecRequest:
         self, mock_execute, client, auth_headers, mock_exec_response
     ):
         """
-        Test LibreChat request with session_id for file access.
+        Test LibreChat request with session_id for file and Python state continuity.
 
         LibreChat sends session_id to access files from previous executions.
         From CodeExecutor.ts: "Session ID from a previous response to access generated files."
-        Files are loaded into /mnt/data/ and are READ-ONLY.
+        In this backend, Python also reuses interpreter state when the session
+        is reused. Files are loaded into /mnt/data/ and are READ-ONLY.
         """
         mock_execute.return_value = mock_exec_response
 
@@ -188,6 +180,8 @@ class TestLibreChatExecRequest:
 
         response = client.post("/exec", json=request, headers=auth_headers)
         assert response.status_code == 200
+        forwarded_request = mock_execute.call_args.args[0]
+        assert forwarded_request.session_id == "prev-session-abc123"
 
 
 # =============================================================================
@@ -390,19 +384,19 @@ class TestLibreChatFileUpload:
         assert response.status_code == 200
         result = response.json()
 
-        # API returns {message, session_id, files: [{fileId, filename}]}
+        # API returns {message, storage_session_id, files: [{fileId, filename}]}
         # LibreChat checks: if (result.message !== 'success') throw error
         assert result.get("message") == "success", "LibreChat expects message='success'"
         assert "files" in result
         assert len(result["files"]) == 1
-        assert "session_id" in result
+        assert "storage_session_id" in result
 
         file_info = result["files"][0]
         assert "fileId" in file_info
         assert "filename" in file_info
 
-    def test_upload_response_has_session_id(self, client, auth_headers):
-        """Test that upload response includes a session_id."""
+    def test_upload_response_has_storage_session_id(self, client, auth_headers):
+        """Test that upload response includes a storage_session_id."""
         entity_id = "asst_specific_entity"
         # LibreChat uses 'file' (singular)
         files = {"file": ("test.txt", io.BytesIO(b"content"), "text/plain")}
@@ -411,9 +405,8 @@ class TestLibreChatFileUpload:
         response = client.post("/upload", files=files, data=data, headers=auth_headers)
 
         result = response.json()
-        # API generates a new session_id for uploads (entity_id is currently not used)
-        assert "session_id" in result
-        assert len(result["session_id"]) > 0
+        assert "storage_session_id" in result
+        assert len(result["storage_session_id"]) > 0
 
     def test_librechat_upload_with_user_id_header(self, client, auth_headers):
         """
@@ -728,7 +721,7 @@ class TestLibreChatFileLifecycle:
         assert upload_response.status_code == 200
         upload_result = upload_response.json()
         assert upload_result["message"] == "success"
-        session_id = upload_result["session_id"]
+        session_id = upload_result["storage_session_id"]
         file_id = upload_result["files"][0]["fileId"]
 
         # Step 2: Check summary endpoint
@@ -775,7 +768,7 @@ class TestLibreChatFileLifecycle:
         )
         assert upload_response.status_code == 200
         upload_result = upload_response.json()
-        session_id = upload_result["session_id"]
+        session_id = upload_result["storage_session_id"]
         file_id = upload_result["files"][0]["fileId"]
 
         # Step 2: Execute with file reference
@@ -792,7 +785,11 @@ class TestLibreChatFileLifecycle:
                 "code": "with open('/mnt/data/input.txt') as f: print(f.read())",
                 "lang": "py",
                 "files": [
-                    {"id": file_id, "session_id": session_id, "name": "input.txt"}
+                    {
+                        "id": file_id,
+                        "storage_session_id": session_id,
+                        "name": "input.txt",
+                    }
                 ],
             },
             headers=auth_headers,
@@ -959,7 +956,7 @@ class TestLibreChatPrimeFiles:
         assert upload_response.status_code == 200
         result = upload_response.json()
         assert result["message"] == "success"
-        assert "session_id" in result
+        assert "storage_session_id" in result
         assert len(result["files"]) == 1
 
     def test_prime_files_empty_session_returns_empty_array(self, client, auth_headers):
@@ -1626,6 +1623,105 @@ class TestLibreChatProgrammaticToolCalling:
         assert "session_id" in data
         assert isinstance(data["stdout"], str)
         assert isinstance(data["stderr"], str)
+        assert mock_service.start_execution.await_args.kwargs["timeout"] is None
+
+    @patch("src.api.programmatic._get_ptc_service")
+    def test_ptc_initial_request_uses_millisecond_timeout_contract(
+        self, mock_get_service, client, auth_headers
+    ):
+        """LibreChat-compatible requests should send timeout in milliseconds."""
+        from src.models.programmatic import ProgrammaticExecResponse
+
+        mock_service = AsyncMock()
+        mock_service.start_execution.return_value = ProgrammaticExecResponse(
+            status="completed",
+            session_id="ptc-timeout-session",
+            stdout="done\n",
+            stderr="",
+        )
+        mock_get_service.return_value = mock_service
+
+        from src.dependencies.services import get_session_service
+
+        mock_session_svc = AsyncMock()
+        mock_session_svc.create_session.return_value = Session(
+            session_id="ptc-timeout-session",
+            status=SessionStatus.ACTIVE,
+            created_at=datetime.now(timezone.utc),
+            last_activity=datetime.now(timezone.utc),
+            expires_at=datetime.now(timezone.utc),
+            metadata={},
+        )
+        app.dependency_overrides[get_session_service] = lambda: mock_session_svc
+
+        try:
+            response = client.post(
+                "/exec/programmatic",
+                json={
+                    "code": "print('Hello from PTC')",
+                    "timeout": 60000,
+                },
+                headers=auth_headers,
+            )
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        assert mock_service.start_execution.await_args.kwargs["timeout"] == 60
+
+    @patch("src.api.programmatic._get_ptc_service")
+    def test_ptc_initial_request_accepts_code_env_file_shape(
+        self, mock_get_service, client, auth_headers
+    ):
+        """LibreChat CodeEnvFile refs should survive request parsing unchanged."""
+        from src.models.programmatic import ProgrammaticExecResponse
+
+        mock_service = AsyncMock()
+        mock_service.start_execution.return_value = ProgrammaticExecResponse(
+            status="completed",
+            session_id="ptc-file-session",
+            stdout="done\n",
+            stderr="",
+        )
+        mock_get_service.return_value = mock_service
+
+        from src.dependencies.services import get_session_service
+
+        mock_session_svc = AsyncMock()
+        mock_session_svc.create_session.return_value = Session(
+            session_id="ptc-file-session",
+            status=SessionStatus.ACTIVE,
+            created_at=datetime.now(timezone.utc),
+            last_activity=datetime.now(timezone.utc),
+            expires_at=datetime.now(timezone.utc),
+            metadata={},
+        )
+        app.dependency_overrides[get_session_service] = lambda: mock_session_svc
+
+        try:
+            response = client.post(
+                "/exec/programmatic",
+                json={
+                    "code": "print('Hello from PTC')",
+                    "files": [
+                        {
+                            "storage_session_id": "upload-session",
+                            "id": "file-123",
+                            "name": "report.csv",
+                        }
+                    ],
+                },
+                headers=auth_headers,
+            )
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        forwarded_files = mock_service.start_execution.await_args.kwargs["files"]
+        assert len(forwarded_files) == 1
+        assert forwarded_files[0].session_id == "upload-session"
+        assert forwarded_files[0].id == "file-123"
+        assert forwarded_files[0].name == "report.csv"
 
     @patch("src.api.programmatic._get_ptc_service")
     def test_ptc_tool_call_required_response(
@@ -1640,9 +1736,7 @@ class TestLibreChatProgrammaticToolCalling:
             session_id="ptc-tool-session",
             continuation_token="cont-token-xyz",
             tool_calls=[
-                PTCToolCall(
-                    id="call-abc", name="get_weather", input={"city": "NYC"}
-                ),
+                PTCToolCall(id="call-abc", name="get_weather", input={"city": "NYC"}),
             ],
             stdout="",
             stderr="",
@@ -1783,3 +1877,288 @@ class TestLibreChatProgrammaticToolCalling:
         # Response should be valid regardless of tool error
         assert data["status"] in ("completed", "error")
         mock_service.continue_execution.assert_called_once()
+
+
+# =============================================================================
+# /upload/batch — multi-file uploads (LibreChat skill priming flow)
+# =============================================================================
+
+
+class TestLibreChatUploadBatch:
+    """Tests for POST /upload/batch.
+
+    LibreChat's `crud.js:118` posts repeated `file` fields plus optional
+    `entity_id`. The response must include `succeeded`/`failed` counts and
+    per-file `status` so LibreChat's caller can distinguish hard failures
+    from partial successes (`crud.js:146-172`).
+
+    Filenames may include subdirectories — the agents library uploads skill
+    bundles like `skills/foo/SKILL.md` and verifies on the response with
+    `f.filename.endsWith('/SKILL.md')` (`packages/api/src/agents/skillFiles.ts:160`).
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup_mocks(self):
+        # Track which filenames were stored to verify nested-path preservation
+        # without re-implementing storage in the mock.
+        stored_filenames = []
+
+        async def fake_store(
+            session_id,
+            filename,
+            content,
+            content_type,
+            is_agent_file,
+            is_read_only=False,
+            original_filename=None,
+        ):
+            stored_filenames.append(filename)
+            return f"fid-{len(stored_filenames)}"
+
+        mock_file_service = AsyncMock()
+        mock_file_service.store_uploaded_file = AsyncMock(side_effect=fake_store)
+
+        mock_session_service = AsyncMock()
+        mock_session_service.create_session.return_value = Session(
+            session_id="batch-session-456",
+            status=SessionStatus.ACTIVE,
+            created_at=datetime.now(timezone.utc),
+            last_activity=datetime.now(timezone.utc),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            metadata={},
+        )
+
+        from src.dependencies.services import get_file_service, get_session_service
+
+        app.dependency_overrides[get_file_service] = lambda: mock_file_service
+        app.dependency_overrides[get_session_service] = lambda: mock_session_service
+
+        yield {"stored": stored_filenames, "file_service": mock_file_service}
+
+        app.dependency_overrides.clear()
+
+    def test_response_shape_matches_librechat_contract(self, client, auth_headers):
+        files = [
+            ("file", ("a.txt", io.BytesIO(b"alpha"), "text/plain")),
+            ("file", ("b.txt", io.BytesIO(b"bravo"), "text/plain")),
+        ]
+        response = client.post("/upload/batch", files=files, headers=auth_headers)
+
+        assert response.status_code == 200
+        result = response.json()
+        # All five top-level keys present (LibreChat reads each one)
+        for key in ("message", "storage_session_id", "files", "succeeded", "failed"):
+            assert key in result, f"Missing required key: {key}"
+        assert result["message"] == "success"
+        assert result["succeeded"] == 2
+        assert result["failed"] == 0
+        for entry in result["files"]:
+            # Per-file shape: status, fileId (success only), filename
+            assert entry["status"] == "success"
+            assert "fileId" in entry
+            assert "filename" in entry
+
+    def test_partial_failure_reports_per_file_errors(
+        self, client, auth_headers, setup_mocks
+    ):
+        # `.exe` is not in allowed_file_extensions -> per-file error.
+        files = [
+            ("file", ("good.txt", io.BytesIO(b"ok"), "text/plain")),
+            ("file", ("bad.exe", io.BytesIO(b"\x00"), "application/octet-stream")),
+        ]
+        response = client.post("/upload/batch", files=files, headers=auth_headers)
+
+        assert response.status_code == 200
+        result = response.json()
+        assert result["message"] == "partial"
+        assert result["succeeded"] == 1
+        assert result["failed"] == 1
+
+        statuses = {f["filename"]: f for f in result["files"]}
+        assert statuses["good.txt"]["status"] == "success"
+        assert statuses["bad.exe"]["status"] == "error"
+        assert "error" in statuses["bad.exe"]
+
+    def test_all_failures_report_message_error(self, client, auth_headers):
+        # All files have disallowed extensions
+        files = [
+            ("file", ("bad1.exe", io.BytesIO(b"x"), "application/octet-stream")),
+            ("file", ("bad2.dll", io.BytesIO(b"y"), "application/octet-stream")),
+        ]
+        response = client.post("/upload/batch", files=files, headers=auth_headers)
+
+        assert response.status_code == 200
+        result = response.json()
+        # LibreChat throws if message=='error' (crud.js:158)
+        assert result["message"] == "error"
+        assert result["succeeded"] == 0
+        assert result["failed"] == 2
+
+    def test_empty_batch_returns_422(self, client, auth_headers):
+        response = client.post("/upload/batch", headers=auth_headers)
+        assert response.status_code == 422
+
+    def test_files_field_name_must_be_singular(self, client, auth_headers):
+        # The repeated 'files' (plural) field name is not what LibreChat uses;
+        # we should treat it as missing and 422.
+        files = [("files", ("a.txt", io.BytesIO(b"x"), "text/plain"))]
+        response = client.post("/upload/batch", files=files, headers=auth_headers)
+        assert response.status_code == 422
+
+    def test_entity_id_marks_files_as_agent(self, client, auth_headers, setup_mocks):
+        files = [("file", ("doc.txt", io.BytesIO(b"hi"), "text/plain"))]
+        data = {"entity_id": "asst_skill_123"}
+        response = client.post(
+            "/upload/batch", files=files, data=data, headers=auth_headers
+        )
+
+        assert response.status_code == 200
+        # Verify is_agent_file=True was passed through
+        store = setup_mocks["file_service"].store_uploaded_file
+        assert store.await_count == 1
+        kwargs = store.await_args.kwargs
+        assert kwargs["is_agent_file"] is True
+
+    def test_nested_filename_preserved_in_response(
+        self, client, auth_headers, setup_mocks
+    ):
+        # LibreChat skill priming sends `skills/<skill>/SKILL.md`.
+        files = [
+            (
+                "file",
+                (
+                    "skills/weather_lookup/SKILL.md",
+                    io.BytesIO(b"# Weather skill"),
+                    "text/markdown",
+                ),
+            )
+        ]
+        response = client.post("/upload/batch", files=files, headers=auth_headers)
+
+        assert response.status_code == 200
+        result = response.json()
+        assert result["files"][0]["filename"] == "skills/weather_lookup/SKILL.md"
+        # The stored filename also preserves the path so S3/sandbox round-trip works.
+        assert "skills/weather_lookup/SKILL.md" in setup_mocks["stored"]
+
+    def test_kind_skill_marks_files_as_agent(self, client, auth_headers, setup_mocks):
+        """kind=skill bypasses extension whitelist for skill-priming uploads."""
+        files = [
+            ("file", ("schema.xsd", io.BytesIO(b"<xs:schema/>"), "application/xml"))
+        ]
+        data = {"kind": "skill", "id": "skill_abc123", "version": "3"}
+        response = client.post(
+            "/upload/batch", files=files, data=data, headers=auth_headers
+        )
+
+        assert response.status_code == 200
+        store = setup_mocks["file_service"].store_uploaded_file
+        assert store.await_count == 1
+        kwargs = store.await_args.kwargs
+        assert kwargs["is_agent_file"] is True
+
+    def test_kind_agent_marks_files_as_agent(self, client, auth_headers, setup_mocks):
+        """kind=agent also bypasses extension whitelist."""
+        files = [
+            ("file", ("config.toml", io.BytesIO(b"[tool]"), "application/toml"))
+        ]
+        data = {"kind": "agent", "id": "agent_xyz"}
+        response = client.post(
+            "/upload/batch", files=files, data=data, headers=auth_headers
+        )
+
+        assert response.status_code == 200
+        store = setup_mocks["file_service"].store_uploaded_file
+        assert store.await_count == 1
+        kwargs = store.await_args.kwargs
+        assert kwargs["is_agent_file"] is True
+
+    def test_batch_response_includes_storage_session_id(
+        self, client, auth_headers, setup_mocks
+    ):
+        """LibreChat validates storage_session_id in batch upload response."""
+        files = [("file", ("data.csv", io.BytesIO(b"a,b"), "text/csv"))]
+        response = client.post("/upload/batch", files=files, headers=auth_headers)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert "storage_session_id" in body
+        assert body["storage_session_id"] == body["session_id"]
+
+
+# =============================================================================
+# GET /sessions/{session_id}/objects/{file_id} — liveness probe
+# =============================================================================
+
+
+class TestLibreChatSessionObjectMetadata:
+    """LibreChat's `process.js:363` reads `lastModified` to decide whether
+    a session is still valid (>23h old means re-upload). Format matches the
+    `?detail=summary` listing: ISO 8601 with `Z` and millisecond precision."""
+
+    @pytest.fixture(autouse=True)
+    def setup_mocks(self):
+        from src.dependencies.services import get_file_service
+
+        self.mock = AsyncMock()
+        app.dependency_overrides[get_file_service] = lambda: self.mock
+        yield
+        app.dependency_overrides.clear()
+
+    def test_returns_lastmodified_with_z_suffix(self, client, auth_headers):
+        self.mock.get_file_info.return_value = FileInfo(
+            file_id="fid-1",
+            filename="data.csv",
+            size=12,
+            content_type="text/csv",
+            created_at=datetime(2026, 4, 22, 9, 17, 6, tzinfo=timezone.utc),
+            path="/data/data.csv",
+        )
+        response = client.get("/sessions/sess-1/objects/fid-1", headers=auth_headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert set(body.keys()) == {"lastModified"}
+        assert body["lastModified"].endswith("Z")
+        # Parseable by JS `new Date(...)` => parseable by Python's ISO parser too
+        assert "2026-04-22" in body["lastModified"]
+
+    def test_naive_datetime_normalized_to_utc(self, client, auth_headers):
+        self.mock.get_file_info.return_value = FileInfo(
+            file_id="fid-2",
+            filename="x.txt",
+            size=1,
+            content_type="text/plain",
+            created_at=datetime(2026, 1, 15, 12, 0, 0),  # naive
+            path="/data/x.txt",
+        )
+        response = client.get("/sessions/sess-1/objects/fid-2", headers=auth_headers)
+        assert response.status_code == 200
+        assert response.json()["lastModified"].endswith("Z")
+
+    def test_missing_file_returns_404(self, client, auth_headers):
+        self.mock.get_file_info.return_value = None
+        response = client.get("/sessions/sess-1/objects/missing", headers=auth_headers)
+        # LibreChat catches and re-uploads on 404 -> the desired fallback.
+        assert response.status_code == 404
+
+    def test_lastmodified_matches_summary_endpoint(self, client, auth_headers):
+        """Same FileInfo => same lastModified value across both endpoints
+        (so LibreChat's two read paths agree about session age)."""
+        file_info = FileInfo(
+            file_id="fid-3",
+            filename="y.txt",
+            size=2,
+            content_type="text/plain",
+            created_at=datetime(2026, 3, 14, 9, 26, 53, tzinfo=timezone.utc),
+            path="/data/y.txt",
+        )
+        # Both endpoints share the same get_file_info / list_files-derived value
+        self.mock.get_file_info.return_value = file_info
+        self.mock.list_files.return_value = [file_info]
+
+        obj_resp = client.get("/sessions/sess-1/objects/fid-3", headers=auth_headers)
+        list_resp = client.get("/files/sess-1?detail=summary", headers=auth_headers)
+
+        obj_modified = obj_resp.json()["lastModified"]
+        list_modified = list_resp.json()[0]["lastModified"]
+        assert obj_modified == list_modified
